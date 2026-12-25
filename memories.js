@@ -1,310 +1,385 @@
-// All memories live in this origin's IndexedDB. No account, server, or upload endpoint.
 (() => {
   const $ = id => document.getElementById(id);
-  const dialog=$('window');
-  const panels=[...document.querySelectorAll('#content section')];
-  const letters='letters', photos='photos';
-  const authors=['LZH','LLZ'];
-  let dbPromise, album=[], photo, note, onReturn, statusTimer, busy=false, revision=0;
+  const dialog = $('window');
+  const panels = [...document.querySelectorAll('#content section')];
+  // Both hosts read and write the same GitHub data through this function.
+  const onPages = location.hostname === 'luolongzan.github.io';
+  const endpoints = onPages
+    ? ['https://llzwithlzh.cn/api/memories','https://llzwithlzh-xlpzwjkm.edgeone.dev/api/memories']
+    : [new URL('/api/memories', location.href).href];
+  let api = endpoints[0];
+  const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+  const date = ms => new Date(ms).toLocaleDateString('zh-CN', {year:'numeric',month:'2-digit',day:'2-digit'});
+  let data = {photos:[],letters:[]};
+  let photo, note, editing, onReturn, statusTimer, revision = 0, busy = false;
+  let loaded = false, refreshing = false, offline = false, current = '';
+  let draft = '', draftAuthor = 'LZH';
 
-  function database(){
-    if(!dbPromise) dbPromise=new Promise((resolve,reject)=>{
-      const request=indexedDB.open('lzhwithllz-v1',1);
-      request.onupgradeneeded=()=>{
-        for(const store of [photos,letters]) request.result.createObjectStore(store,{keyPath:'id'});
-      };
-      request.onerror=()=>reject(request.error);
-      request.onsuccess=()=>resolve(request.result);
-    });
-    return dbPromise;
-  }
-  async function transaction(name,writable,action){
-    const db=await database();
-    return new Promise((resolve,reject)=>{
-      const tx=db.transaction(name,writable?'readwrite':'readonly');
-      tx.onabort=()=>reject(tx.error);
-      const request=action(tx.objectStore(name));
-      tx.oncomplete=()=>resolve(request?.result);
-    });
-  }
-  const all=async name=>(await transaction(name,false,s=>s.getAll())).sort((a,b)=>b.date-a.date);
-  const put=(name,item)=>transaction(name,true,s=>s.put(item));
-  const erase=(name,key)=>transaction(name,true,s=>s.delete(key));
-  const date=ms=>new Date(ms).toLocaleDateString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'});
-
-  function status(message='',persist=false){
+  function status(message = '', persist = false) {
     clearTimeout(statusTimer);
-    $('status').textContent=message;
-    if(!persist) statusTimer=setTimeout(()=>$('status').textContent='',4400);
+    $('status').textContent = message;
+    if (!persist) statusTimer = setTimeout(() => $('status').textContent = '', 4400);
   }
-  function guarded(action){
-    return async (...args)=>{
-      if(busy) return;
-      try{await action(...args)}
-      catch(error){
-        status(error?.name==='QuotaExceededError'?'浏览器空间不足，请先备份相册并腾出空间。':'无法保存或读取，请检查浏览器是否允许本地存储。');
+  function notice(message) {
+    $('notice').textContent = message;
+    setTimeout(() => $('notice').textContent = '', 4500);
+  }
+  class SyncError extends Error {}
+  async function request(change) {
+    const options = {cache:'no-store', signal:AbortSignal.timeout(change ? 50000 : 20000)};
+    if (change) Object.assign(options, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(change)
+    });
+    try {
+      let response;
+      // Only discover endpoints with GET. Never replay a POST after an uncertain result.
+      if (!change && endpoints.length > 1) {
+        for (const url of [api,...endpoints.filter(endpoint => endpoint !== api)]) {
+          try {
+            response = await fetch(url,options);
+            if (response.ok && response.headers.get('content-type')?.includes('application/json')) {
+              api = url;
+              break;
+            }
+          } catch { /* Try the other public address. */ }
+        }
+        if (!response?.ok) throw new Error();
+      } else response = await fetch(api,options);
+      if (response.status === 409) throw new SyncError('内容已被其他设备修改或删除，请返回列表查看最新版本。');
+      if (response.status === 413) throw new SyncError('图片太大，请换一张较小的照片。');
+      if (response.status === 507) throw new SyncError('公开空间已满，请先整理相册或信箱。');
+      if (response.status === 429) throw new SyncError('保存太频繁，请稍后再试。');
+      if (response.status === 400) throw new SyncError('内容格式不正确，请检查后重试。');
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      if (!Array.isArray(result.photos) || !Array.isArray(result.letters)) throw new Error();
+      return result;
+    } catch (error) {
+      if (error instanceof SyncError) throw error;
+      if (change) throw new SyncError('暂时无法确认保存结果，请返回列表刷新后再试。');
+      throw new SyncError('暂时无法读取，请检查网络。');
+    }
+  }
+  function guarded(action) {
+    return async event => {
+      if (event?.type === 'submit') event.preventDefault();
+      if (busy) return;
+      try { await action(event); }
+      catch (error) {
+        status(error instanceof SyncError ? error.message : '操作失败，请稍后重试。',true);
+      } finally {
+        busy = false;
+        dialog.removeAttribute('aria-busy');
       }
-      finally{busy=false;dialog.removeAttribute('aria-busy')}
     };
   }
-  const click=(id,fn)=>$(id).addEventListener('click',guarded(fn));
-  function show(id,title,back){
+  const click = (id,fn) => $(id).addEventListener('click',guarded(fn));
+  function lock(message) {
     ++revision;
+    busy = true;
+    dialog.setAttribute('aria-busy','true');
+    status(message,true);
+  }
+  async function save(change, message = '正在保存到 GitHub…') {
+    lock(message);
+    data = await request(change);
+    loaded = true;
+    offline = false;
+  }
+  function show(id,title,back) {
+    ++revision;
+    current = id;
     status();
-    for(const section of panels) section.hidden=section.id!==id;
-    $('heading').textContent=title;
-    $('back').hidden=!back;
-    onReturn=back;
-    if(!dialog.open) dialog.showModal();
-    $('content').scrollTop=0;
-    if(id==='writer') $('text').focus();
+    for (const section of panels) section.hidden = section.id !== id;
+    $('heading').textContent = title;
+    $('back').hidden = !back;
+    onReturn = back;
+    if (!dialog.open) dialog.showModal();
+    $('content').scrollTop = 0;
+    if (id === 'writer') $('text').focus();
     else $('close').focus({preventScroll:true});
   }
-  function close(){if(!busy) dialog.close()}
-  $('close').onclick=close;
-  $('back').onclick=guarded(()=>onReturn?.());
-  dialog.addEventListener('click',e=>{if(e.target===dialog) close()});
-  dialog.addEventListener('cancel',e=>{if(busy)e.preventDefault()});
-  dialog.addEventListener('close',()=>{
+  function close() { if (!busy) dialog.close(); }
+  $('close').onclick = close;
+  $('back').onclick = guarded(() => onReturn?.());
+  dialog.addEventListener('click',e => { if (e.target === dialog) close(); });
+  dialog.addEventListener('cancel',e => { if (busy) e.preventDefault(); });
+  dialog.addEventListener('close',() => {
     ++revision;
-    album=[];
+    current = '';
     $('grid').replaceChildren();
     $('full').removeAttribute('src');
     $('notes').replaceChildren();
-    $('copyManually').value='';
-    photo=null;
-    note=null;
+    $('copyManually').value = '';
+    photo = note = editing = null;
   });
-  function confirmDelete(question,back,remove){
-    $('question').textContent=question;
+  function confirmDelete(question,back,remove) {
+    $('question').textContent = question;
     show('confirm','确认删除',back);
-    $('cancel').onclick=guarded(back);
-    $('remove').onclick=guarded(remove);
+    $('cancel').onclick = guarded(back);
+    $('remove').onclick = guarded(remove);
     $('cancel').focus();
   }
-  function download(blob,name){
-    const a=document.createElement('a');
-    a.href=URL.createObjectURL(blob);
-    a.download=name;
-    document.body.append(a);a.click();a.remove();
-    setTimeout(()=>URL.revokeObjectURL(a.href),60000);
-  }
-  function button(parent,className){
-    const b=document.createElement('button');
-    b.type='button';b.className=className;parent.append(b);
+  function button(parent,className) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = className;
+    parent.append(b);
     return b;
   }
-  function drawAlbum(){
-    $('emptyAlbum').hidden=album.length>0;
-    $('export').hidden=!album.length;
-    $('grid').replaceChildren();
-    for(const [index,item] of album.entries()){
-      const card=button($('grid'),'photo');
-      const image=new Image();
-      image.loading='lazy';image.alt='照片 '+(index+1);image.src=item.src;
-      const caption=document.createElement('span');
-      caption.textContent=item.caption||date(item.date);
-      card.append(image,caption);
-      card.onclick=()=>view(item);
-    }
-  }
-  async function openAlbum(){
-    show('album','我们的相册');
-    const current=revision;
-    const items=await all(photos);
-    if(current!==revision)return;
-    album=items;
-    drawAlbum();
-  }
-  click('photos',openAlbum);
-  function view(item){
-    photo=item;
-    $('prev').hidden=$('next').hidden=album.length<2;
-    $('full').src=photo.src;
-    $('caption').value=photo.caption;
-    show('viewer','照片  '+(album.indexOf(item)+1)+' / '+album.length,openAlbum);
-  }
-  function move(n){
-    if(album.length>1) view(album[(album.indexOf(photo)+n+album.length)%album.length]);
-  }
-  $('prev').onclick=()=>move(-1);
-  $('next').onclick=()=>move(1);
-  dialog.addEventListener('keydown',e=>{
-    if(!$('viewer').hidden && e.target!==$('caption')){
-      if(e.key==='ArrowLeft') move(-1);
-      if(e.key==='ArrowRight') move(1);
-    }
-  });
-  $('captionForm').onsubmit=guarded(async e=>{
-    e.preventDefault();
-    const updated={...photo,caption:$('caption').value.trim()};
-    await put(photos,updated);
-    await openAlbum();status('说明已保存');
-  });
-  click('savePhoto',async()=>{
-    const link=document.createElement('a');
-    link.download='LZH-LLZ-'+photo.date+'.jpg';link.href=photo.src;link.click();
-  });
-  click('deletePhoto',()=>confirmDelete('要从这台设备上删除这张照片吗？',()=>view(photo),async()=>{
-    await erase(photos,photo.id);await openAlbum();status('已删除照片');
-  }));
 
-  async function makeImage(source){
-    const image=new Image();
-    image.src=source;
-    await image.decode();
-    const ratio=Math.min(1,1920/Math.max(image.naturalWidth,image.naturalHeight));
-    const canvas=document.createElement('canvas');
-    canvas.width=Math.max(1,Math.round(image.naturalWidth*ratio));
-    canvas.height=Math.max(1,Math.round(image.naturalHeight*ratio));
-    const ctx=canvas.getContext('2d');
-    ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
-    ctx.drawImage(image,0,0,canvas.width,canvas.height);
-    const result=canvas.toDataURL('image/jpeg',.9);
-    if(!result.startsWith('data:image/jpeg;base64,'))throw new Error('decode');
-    return result;
-  }
-  click('upload',()=>$('files').click());
-  $('files').onchange=guarded(async e=>{
-    const files=[...e.target.files];
-    e.target.value='';
-    if(!files.length)return;
-    busy=true;dialog.setAttribute('aria-busy','true');
-    const items=[];
-    for(const [i,file] of files.entries()){
-      status('正在整理照片 '+(i+1)+' / '+files.length,true);
-      if(!file.type.startsWith('image/')||file.type.includes('svg')) continue;
-      const url=URL.createObjectURL(file);
-      try{
-        const src=await makeImage(url);
-        items.push({id:crypto.randomUUID(),src,date:Date.now(),caption:''});
-      }catch{ /* Skip undecodable photos, retaining the rest of the selection. */ }
-      finally{URL.revokeObjectURL(url)}
-    }
-    await addPhotos(items);
-    status('已保存 '+items.length+' 张照片'+(items.length<files.length?'，部分文件无法读取，请尝试 JPG 或 PNG。':''));
-  });
-  async function addPhotos(items){
-    if(!items.length)return;
-    await transaction(photos,true,store=>{for(const item of items)store.add(item)});
-    album=items.reverse().concat(album);drawAlbum();
-    $('content').scrollTop=0;
-  }
-  click('export',()=>{
-    const file=new Blob([JSON.stringify({format:'lzhwithllz/1',album})],{type:'application/json'});
-    download(file,'LZH-LLZ-相册-'+new Date().toISOString().slice(0,10)+'.json');
-    status('已打包 '+album.length+' 张照片和说明。文件内含原图内容，请只发给对方。');
-  });
-  click('import',()=>$('bundle').click());
-  const validDate=value=>Number.isSafeInteger(value)&&value>0&&value<8640000000000000;
-  const validId=value=>typeof value==='string'&&/^[0-9a-f-]{36}$/.test(value);
-  $('bundle').onchange=guarded(async e=>{
-    const file=e.target.files[0];
-    e.target.value='';
-    if(!file)return;
-    busy=true;dialog.setAttribute('aria-busy','true');
-    const items=[];
-    try{
-      const pack=JSON.parse(await file.text());
-      if(pack.format!=='lzhwithllz/1'||!Array.isArray(pack.album))throw new Error();
-      const known=new Set(album.map(p=>p.id));
-      for(const [index,item] of pack.album.entries()){
-        status('正在读取相册 '+(index+1)+' / '+pack.album.length,true);
-        const {id,date,caption,src}=item;
-        if(!validId(id)||!validDate(date)||typeof caption!=='string'||caption.length>60||
-          typeof src!=='string'||!/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(src)) throw new Error();
-        if(known.has(id))continue;
-        const check=new Image();check.src=src;await check.decode();
-        if(Math.max(check.width,check.height)>1920)throw new Error();
-        known.add(id);items.unshift({id,date,caption,src});
+  // Refresh open lists without taking focus away from a draft or overwriting an edit.
+  async function refresh() {
+    if (busy || !dialog.open || !['album','mail'].includes(current) || document.hidden) return;
+    const token = revision;
+    if (refreshing === token) return;
+    refreshing = token;
+    const valid = () => token === revision && !busy && dialog.open;
+    try {
+      let next, fallback = false;
+      try { next = await request(); }
+      catch (error) {
+        if (!valid() || loaded) throw error;
+        const snapshot = await fetch('memories/index.json',{cache:'no-store',signal:AbortSignal.timeout(8000)});
+        if (!snapshot.ok) throw error;
+        next = await snapshot.json();
+        if (!Array.isArray(next.photos) || !Array.isArray(next.letters)) throw error;
+        fallback = true;
       }
-    }catch{return status('无法读取这个文件，请选择在本页打包的相册。')}
-    await addPhotos(items);
-    status(items.length?'已导入 '+items.length+' 张新照片':'这些照片已经在相册里了');
-  });
-
-  // Sharing uses a URL fragment. Only a reader's explicit save adds it to their inbox.
-  async function inbox(){
-    show('mail','留言信箱');
-    const current=revision;
-    const items=await all(letters);
-    if(current!==revision)return;
-    $('emptyMail').hidden=items.length>0;
-    $('notes').replaceChildren();
-    for(const item of items){
-      const line=button($('notes'),'note');
-      const meta=document.createElement('span'),preview=document.createElement('strong');
-      meta.textContent=item.author+'  ·  '+date(item.date);
-      preview.textContent=item.text;
-      line.append(meta,preview);
-      line.onclick=()=>read(item);
+      if (!valid()) return;
+      const changed = !loaded || offline !== fallback || JSON.stringify(next) !== JSON.stringify(data);
+      if (!loaded || offline) status();
+      data = next;
+      loaded = true;
+      offline = fallback;
+      if (changed) drawList();
+      if (offline) status('同步服务暂时无法连接，正在显示上次发布的内容。',true);
+    } catch {
+      if (!valid()) return;
+      offline = true;
+      status(loaded ? '同步暂时中断，稍后会自动重试。' : '暂时无法读取，稍后会自动重试。',true);
+    } finally {
+      if (refreshing === token) refreshing = false;
     }
   }
-  click('letters',inbox);
-  click('compose',()=>show('writer','写一封信',inbox));
-  $('text').oninput=()=>$('count').textContent=$('text').value.length+' / 300';
-  $('letterForm').onsubmit=guarded(async e=>{
-    e.preventDefault();
-    const text=$('text').value.trim();
-    if(!text)return status('先写一点想说的话吧');
-    const author=new FormData(e.target).get('author');
-    const item={id:crypto.randomUUID(),text,date:Date.now(),author};
-    await put(letters,item);
-    $('text').value='';$('text').oninput();
-    read(item);status('已收进这台设备的信箱');
-  });
-  function read(item,incoming=false){
-    note=item;
-    $('to').textContent='致 '+(item.author==='LZH'?'LLZ':'LZH');
-    $('body').textContent=item.text;
-    $('from').textContent=item.author+'  ·  '+date(item.date);
-    $('keep').hidden=!incoming;
-    $('deleteNote').hidden=$('copy').hidden=$('privacy').hidden=incoming;
-    $('copyManually').hidden=true;
-    show('read',incoming?'一封圣诞来信':'圣诞信笺',inbox);
+  function list(id, reload = true) {
+    show(id,id === 'album' ? '我们的相册' : '留言信箱');
+    drawList();
+    if (!loaded) status('正在同步…',true);
+    else if (offline) status('同步暂时中断，稍后会自动重试。',true);
+    if (reload) refresh();
   }
-  click('deleteNote',()=>confirmDelete('要从这台设备上删除这封信吗？已分享的链接仍能打开。',()=>read(note),async()=>{
-    await erase(letters,note.id);await inbox();status('已删除信件');
+  function drawList() {
+    if (current === 'album') drawAlbum();
+    else drawMail();
+  }
+  setInterval(refresh,15000);
+  window.addEventListener('online',refresh);
+  document.addEventListener('visibilitychange',refresh);
+  const openAlbum = () => list('album');
+  const inbox = () => list('mail');
+  click('photos',openAlbum);
+  click('letters',inbox);
+  function photoURL(item) {
+    if (offline) return 'memories/photos/'+item.id+'.jpg';
+    const url = new URL(api);
+    url.searchParams.set('photo',item.id);
+    return url.href;
+  }
+  function drawAlbum() {
+    $('emptyAlbum').hidden = !loaded || data.photos.length > 0;
+    $('grid').replaceChildren();
+    for (const [index,item] of data.photos.entries()) {
+      const card = button($('grid'),'photo');
+      const image = new Image();
+      image.loading = 'lazy';
+      image.alt = '照片 '+(index+1);
+      image.src = photoURL(item);
+      const caption = document.createElement('span');
+      caption.textContent = item.caption || date(item.date);
+      card.append(image,caption);
+      card.onclick = () => view(item);
+    }
+  }
+  function view(item) {
+    photo = item;
+    $('prev').hidden = $('next').hidden = data.photos.length < 2;
+    $('full').src = photoURL(item);
+    $('caption').value = photo.caption || '';
+    show('viewer','照片  '+(data.photos.indexOf(item)+1)+' / '+data.photos.length,openAlbum);
+  }
+  function move(n) {
+    const album = data.photos;
+    if (!busy && album.length > 1) view(album[(album.indexOf(photo)+n+album.length)%album.length]);
+  }
+  $('prev').onclick = () => move(-1);
+  $('next').onclick = () => move(1);
+  dialog.addEventListener('keydown',e => {
+    if (current === 'viewer' && e.target !== $('caption')) {
+      if (e.key === 'ArrowLeft') move(-1);
+      if (e.key === 'ArrowRight') move(1);
+    }
+  });
+  $('captionForm').onsubmit = guarded(async () => {
+    await save({action:'editPhoto',id:photo.id,version:photo.version,caption:$('caption').value.trim()});
+    list('album',false);
+    status('说明已同步');
+  });
+  click('savePhoto',async () => {
+    lock('正在下载…');
+    const response = await fetch(photoURL(photo));
+    if (!response.ok) throw new Error();
+    const link = document.createElement('a');
+    link.download = 'LZH-LLZ-'+photo.date+'.jpg';
+    link.href = URL.createObjectURL(await response.blob());
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href),60000);
+    status();
+  });
+  click('deletePhoto',() => confirmDelete('要从公开相册删除这张照片吗？',() => view(photo),async () => {
+    await save({action:'deletePhoto',id:photo.id,version:photo.version});
+    list('album',false);
+    status('已删除照片');
   }));
-  click('copy',async()=>{
-    const data=new TextEncoder().encode(JSON.stringify(note));
-    const link=location.href.split('#')[0]+'#letter='+btoa(String.fromCharCode(...data));
-    try{
+
+  async function makeImage(file) {
+    if (!file.type.startsWith('image/') || file.type.includes('svg')) throw new Error();
+    const image = new Image();
+    image.src = URL.createObjectURL(file);
+    try {
+      await image.decode();
+      let ratio = Math.min(1,1920/Math.max(image.naturalWidth,image.naturalHeight));
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      for (let attempt = 0; attempt < 4; attempt++, ratio *= .8) {
+        canvas.width = Math.max(1,Math.round(image.naturalWidth*ratio));
+        canvas.height = Math.max(1,Math.round(image.naturalHeight*ratio));
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.drawImage(image,0,0,canvas.width,canvas.height);
+        const jpeg = canvas.toDataURL('image/jpeg',.88);
+        if (jpeg.startsWith('data:image/jpeg;base64,') && jpeg.length <= 2400000) return jpeg.split(',')[1];
+      }
+      throw new Error();
+    } finally { URL.revokeObjectURL(image.src); }
+  }
+  click('upload',() => $('files').click());
+  $('files').onchange = guarded(async e => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (!files.length) return;
+    lock('正在整理照片…');
+    let count = 0;
+    for (const [index,file] of files.entries()) {
+      let jpeg;
+      try { jpeg = await makeImage(file); } catch { continue; }
+      try {
+        await save({action:'addPhoto',id:crypto.randomUUID(),jpeg},'正在公开照片 '+(index+1)+' / '+files.length);
+      } catch (error) {
+        throw new SyncError('已同步 '+count+' 张。'+error.message);
+      }
+      ++count;
+      drawAlbum();
+    }
+    status('已同步 '+count+' 张照片'+(count < files.length ? '，部分文件无法读取，请尝试 JPG 或 PNG。' : ''));
+  });
+
+  function drawMail() {
+    $('emptyMail').hidden = !loaded || data.letters.length > 0;
+    $('notes').replaceChildren();
+    for (const item of data.letters) {
+      const line = button($('notes'),'note');
+      const meta = document.createElement('span'), preview = document.createElement('strong');
+      meta.textContent = item.author+'  ·  '+date(item.date);
+      preview.textContent = item.text;
+      line.append(meta,preview);
+      line.onclick = () => read(item);
+    }
+  }
+  function write(item) {
+    editing = item;
+    $('text').value = item ? item.text : draft;
+    $('letterForm').elements.author.value = item ? item.author : draftAuthor;
+    $('count').textContent = $('text').value.length+' / 300';
+    $('send').textContent = item ? '保存修改' : '公开寄出';
+    show('writer',item ? '编辑信件' : '写一封信',item ? () => read(item) : inbox);
+  }
+  click('compose',() => write(null));
+  click('editNote',() => write(note));
+  $('letterForm').oninput = () => {
+    $('count').textContent = $('text').value.length+' / 300';
+    if (!editing) {
+      draft = $('text').value;
+      draftAuthor = $('letterForm').elements.author.value;
+    }
+  };
+  $('letterForm').onsubmit = guarded(async () => {
+    const text = $('text').value.trim();
+    if (!text) return status('先写一点想说的话吧');
+    const author = $('letterForm').elements.author.value;
+    const change = editing ? {action:'editLetter',id:editing.id,version:editing.version} :
+      {action:'addLetter',id:crypto.randomUUID()};
+    await save({...change,text,author});
+    if (!editing) draft = '';
+    read(data.letters.find(item => item.id === change.id));
+    status(editing ? '修改已同步' : '信件已公开寄出');
+  });
+  function read(item,legacy = false) {
+    note = item;
+    $('to').textContent = '致 '+(item.author === 'LZH' ? 'LLZ' : 'LZH');
+    $('body').textContent = item.text;
+    $('from').textContent = item.author+'  ·  '+date(item.date);
+    $('deleteNote').hidden = $('editNote').hidden = $('copy').hidden = $('privacy').hidden = legacy;
+    $('copyManually').hidden = true;
+    show('read',legacy ? '一封圣诞来信' : '圣诞信笺',inbox);
+  }
+  click('deleteNote',() => confirmDelete('要从公开信箱删除这封信吗？',() => read(note),async () => {
+    await save({action:'deleteLetter',id:note.id,version:note.version});
+    list('mail',false);
+    status('已删除信件');
+  }));
+  click('copy',async () => {
+    const link = location.href.split('#')[0]+'#letter='+note.id;
+    try {
       await navigator.clipboard.writeText(link);
       status('链接已复制，可以发给对方了');
-    }catch{
-      $('copyManually').value=link;
-      $('copyManually').hidden=false;
+    } catch {
+      $('copyManually').value = link;
+      $('copyManually').hidden = false;
       $('copyManually').select();
       status('长按选中的链接即可复制');
     }
   });
-  click('keep',async()=>{
-    const existing=(await all(letters)).find(n=>n.id===note.id);
-    if(!existing || existing.text!==note.text || existing.author!==note.author) {
-      await put(letters,{...note,id:existing?crypto.randomUUID():note.id});
-    }
-    await inbox();status('已收进这台设备的信箱');
-  });
-  function receive(){
-    if(!location.hash.startsWith('#letter='))return;
-    const hash=location.hash.slice(8);
+  async function receive() {
+    if (!location.hash.startsWith('#letter=')) return;
+    if (dialog.open) return dialog.addEventListener('close',receive,{once:true});
+    const hash = location.hash.slice(8);
     history.replaceState(null,'',location.pathname+location.search);
-    try {
-      if(hash.length>4000)throw new Error();
-      const bytes=Uint8Array.from(atob(hash),c=>c.charCodeAt(0));
-      const {id,date,text,author}=JSON.parse(new TextDecoder().decode(bytes));
-      if(!authors.includes(author)||!validDate(date)||!validId(id)||typeof text!=='string'||!text.trim()||text.length>300)throw new Error();
-      read({id,date,text,author},true);
-    }catch{
-      $('notice').textContent='来信链接不完整，请让对方再发一次。';
-      setTimeout(()=>$('notice').textContent='',4500);
+    if (idPattern.test(hash)) {
+      const token = revision;
+      try {
+        const next = await request();
+        if (revision !== token) return;
+        data = next;
+        loaded = true;
+        offline = false;
+        const item = data.letters.find(n => n.id === hash);
+        if (item) read(item);
+        else notice('这封信已被删除或不存在。');
+      } catch { notice('暂时无法读取这封信，请稍后重试。'); }
+      return;
     }
+    // Existing self-contained links remain readable, but never publish their contents.
+    try {
+      if (hash.length > 4000) throw new Error();
+      const bytes = Uint8Array.from(atob(hash),c => c.charCodeAt(0));
+      const item = JSON.parse(new TextDecoder().decode(bytes));
+      if (!['LZH','LLZ'].includes(item.author) || !Number.isSafeInteger(item.date) ||
+          typeof item.text !== 'string' || !item.text.trim() || item.text.length > 300) throw new Error();
+      read(item,true);
+    } catch { notice('来信链接不完整，请让对方再发一次。'); }
   }
-  if($('scene').classList.contains('arrived')) receive();
-  else $('scene').addEventListener('arrival',()=>{
-    if(dialog.open)dialog.addEventListener('close',receive,{once:true});
-    else receive();
-  },{once:true});
+  if ($('scene').classList.contains('arrived')) receive();
+  else $('scene').addEventListener('arrival',receive,{once:true});
   window.addEventListener('hashchange',receive);
 })();

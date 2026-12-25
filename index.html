@@ -12,7 +12,7 @@
   <link rel="preload" href="assets/fusion.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
   <script src="scene.js" defer></script>
-  <script src="memories.js" defer></script>
+  <script src="memories.js?v=2" defer></script>
 </head>
 <body>
   <main class="scene" id="scene">
@@ -59,7 +59,7 @@
       </div>
       <div class="content" id="content">
         <section id="album" hidden>
-          <div class="empty" id="emptyAlbum">
+          <div class="empty" id="emptyAlbum" hidden>
             <img src="assets/camera.svg" alt="">
             <h3>第一张，想放哪张合照？</h3>
             <p>把喜欢的瞬间，留在这个冬天。</p>
@@ -68,11 +68,8 @@
           <div class="row">
             <button type="button" class="primary" id="upload">＋ 添加照片</button>
             <input id="files" type="file" multiple accept="image/*" hidden>
-            <button type="button" class="secondary" id="export" hidden>打包相册</button>
-            <button type="button" class="secondary" id="import">导入相册</button>
-            <input id="bundle" type="file" accept=".json,application/json" hidden>
           </div>
-          <p class="hint">照片仅存在此浏览器。把相册打包发给对方，对方导入后就能看到。</p>
+          <p class="hint">照片会公开保存到 GitHub。所有人都能查看、修改说明和删除照片。</p>
         </section>
         <section id="viewer" hidden>
           <div class="picture">
@@ -90,7 +87,7 @@
           </div>
         </section>
         <section id="mail" hidden>
-          <div class="empty" id="emptyMail">
+          <div class="empty" id="emptyMail" hidden>
             <img src="assets/letter.svg" alt="">
             <h3>给你的一封圣诞来信</h3>
             <p>愿你有热可可暖手，有我在身旁。</p>
@@ -99,7 +96,7 @@
           <div class="row">
             <button type="button" class="primary" id="compose">＋ 写一封信</button>
           </div>
-          <p class="hint">信件仅存在此浏览器。打开一封信，复制链接发给对方。</p>
+          <p class="hint">信件会公开保存到 GitHub。所有人都能阅读、编辑和删除信件。</p>
         </section>
         <section id="writer" hidden>
           <form id="letterForm">
@@ -109,9 +106,10 @@
               <label><input type="radio" name="author" value="LLZ"> LLZ</label>
             </fieldset>
             <textarea rows="6" maxlength="300" id="text" required aria-label="信的内容" placeholder="这个圣诞节，想对你说…" autofocus></textarea>
+            <p class="hint">这封信会公开，其他设备也能看到。</p>
             <div class="row">
               <small id="count">0 / 300</small>
-              <button class="primary" type="submit">放进信箱</button>
+              <button class="primary" id="send" type="submit">公开寄出</button>
             </div>
           </form>
         </section>
@@ -122,11 +120,11 @@
           </article>
           <div class="row">
             <button type="button" class="primary" id="copy">复制分享链接</button>
-            <button type="button" class="primary" id="keep" hidden>收进信箱</button>
+            <button type="button" class="secondary" id="editNote">编辑信件</button>
             <button type="button" class="danger" id="deleteNote">删除信件</button>
           </div>
           <input id="copyManually" readonly aria-label="手动复制链接" hidden>
-          <p class="hint" id="privacy">信的内容包含在链接中，拿到链接的人都能读到。请只发给对方。</p>
+          <p class="hint" id="privacy">公开信件 · 任何人都可以阅读和编辑。</p>
         </section>
         <section id="confirm" hidden>
           <h3 id="question"></h3>
@@ -134,6 +132,7 @@
             <button type="button" class="secondary" id="cancel">取消</button>
             <button type="button" class="primary" id="remove">确认删除</button>
           </div>
+          <p class="hint">所有设备都会同步删除。GitHub 提交历史中仍会保留旧版本。</p>
         </section>
       </div>
       <div id="status" role="status"></div>
